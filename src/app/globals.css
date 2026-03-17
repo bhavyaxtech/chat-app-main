@@ -1,0 +1,35 @@
+@import "tailwindcss";
+@custom-variant dark (&:is(.dark *), .dark);
+
+@theme {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-brand-500: var(--brand-500);
+  --color-brand-600: var(--brand-600);
+  --color-brand-700: var(--brand-700);
+}
+
+:root {
+  --background: #fdfdfd;
+  --foreground: #171717;
+  /* Burnt Amber for Light Mode */
+  --brand-500: #e56b3e;
+  --brand-600: #cc5500;
+  --brand-700: #b34a00;
+}
+
+.dark {
+  --background: #000000;
+  --foreground: #ededed;
+  /* Deep Indigo ("Purple") for Dark Mode */
+  --brand-500: #6366f1;
+  --brand-600: #4f46e5;
+  --brand-700: #4338ca;
+}
+
+body {
+  color: var(--foreground);
+  background: var(--background);
+  font-family: var(--font-inter), "Segoe UI", system-ui, -apple-system, sans-serif;
+  transition: background-color 0.3s ease, color 0.3s ease;
+}
