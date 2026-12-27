@@ -1,215 +1,90 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
-import ChatRoom from "./components/ChatRoom";
-import JoinCreate from "./components/JoinCreate";
+import { useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import { useWebSocket } from "./hooks/useWebSocket";
-import { MessagesSquare } from "lucide-react";
-import AvailableRooms from "./components/AvailableRooms";
+import JoinCreate from "./components/JoinCreate";
 import { toast } from "sonner";
 import { useEncryption } from "./context/EncryptionContext";
 
-export type RoomUser = {
-  id: string;
-  username: string;
-};
+const ChatRoom = dynamic(() => import("./components/ChatRoom"), {
+  loading: () => <p className="loading-room" role="status">Opening the room…</p>,
+});
 
 export type Room = {
   id: string;
-  users: RoomUser[];
+  users: { id: string; username: string }[];
   isProtected?: boolean;
 };
 
-async function hashPassword(pw: string): Promise<string> {
-  const buf = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(pw)
-  );
-  return Array.from(new Uint8Array(buf))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
+const errors: Record<string, string> = {
+  ROOM_NOT_FOUND: "That room is no longer available.",
+  ROOM_FULL: "This room has reached its 50-person limit.",
+  WRONG_PASSWORD: "Check the room password and try again.",
+  RATE_LIMITED: "Slow down and try again in a moment.",
+};
 
 export default function Home() {
-  const [roomId, setRoomId] = useState<string | null>(null);
-  const [isRoomProtected, setIsRoomProtected] = useState<boolean>(false);
-  const [rooms, setRooms] = useState<Room[]>([]);
-  const [username, setUsername] = useState<string>("");
-  const [initialRoomCode, setInitialRoomCode] = useState<string>("");
-
+  const [room, setRoom] = useState<{ id: string; isProtected: boolean } | null>(null);
+  const [rooms, setRooms] = useState<Room[] | null>(null);
+  const [invitation, setInvitation] = useState<{ id: string; key: Uint8Array | null }>();
+  const [pending, setPending] = useState(false);
   const { setRoomKey, base64ToKey } = useEncryption();
-  const usernameRef = useRef(username);
-  const roomIdRef = useRef(roomId);
-  useEffect(() => {
-    usernameRef.current = username;
-  }, [username]);
+  const { connectionStatus, lastMessage, sendMessage, subscribeRoom } = useWebSocket();
 
   useEffect(() => {
-    roomIdRef.current = roomId;
-  }, [roomId]);
-
-  // Reconnect callback: re-join the current room
-  const onReconnected = useCallback(() => {
-    if (roomIdRef.current && usernameRef.current) {
-      sendMessage({
-        type: "join",
-        payload: {
-          roomId: roomIdRef.current,
-          username: usernameRef.current,
-        },
-      });
-    }
-  }, []);
-
-  const { connectionStatus, lastMessage, sendMessage } = useWebSocket({
-    onReconnected,
-  });
-
-  // Parse encryption key from URL hash on mount
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-
-    const hash = window.location.hash;
-    if (hash.includes("key=")) {
-      const keyB64 = hash.split("key=")[1];
-      if (keyB64) {
-        try {
-          const key = base64ToKey(keyB64);
-          setRoomKey(key);
-        } catch {
-          console.error("Invalid encryption key in URL");
-        }
+    const url = new URL(window.location.href);
+    const id = url.searchParams.get("room");
+    if (!id) return;
+    let key: Uint8Array | null = null;
+    const rawKey = new URLSearchParams(url.hash.slice(1)).get("key");
+    if (rawKey) {
+      try {
+        const decoded = base64ToKey(rawKey.replaceAll(" ", "+"));
+        if (decoded.length === 32) key = decoded;
+      } catch {
+        // An invalid key should not prevent a password-based join.
       }
     }
-
-    // Parse room from URL query params
-    const params = new URLSearchParams(window.location.search);
-    const roomFromUrl = params.get("room");
-    if (roomFromUrl) {
-      setInitialRoomCode(roomFromUrl);
-      setRoomId(null); // Will need to join via the form
-    }
-  }, [base64ToKey, setRoomKey]);
+    setInvitation({ id, key });
+  }, [base64ToKey]);
 
   useEffect(() => {
     if (!lastMessage) return;
-
-    switch (lastMessage.type) {
-      case "rooms":
-        setRooms(lastMessage.payload.rooms);
-        if (!lastMessage.payload.rooms.length) toast.info("No rooms found");
-        else toast.success("Rooms fetched successfully");
-        break;
-
-      case "roomJoined":
-        setRoomId(lastMessage.payload.roomId);
-        setIsRoomProtected(!!lastMessage.payload.isProtected);
-        break;
-
-      case "roomCreated":
-        setRoomId(lastMessage.payload.roomId);
-        setIsRoomProtected(!!lastMessage.payload.isProtected);
-        break;
-
-      case "error": {
-        const { code, message } = lastMessage.payload;
-        switch (code) {
-          case "ROOM_NOT_FOUND":
-            toast.error("Room not found.");
-            setRoomId(null);
-            break;
-          case "ROOM_FULL":
-            toast.error("This room is full (50 users max).");
-            break;
-          case "WRONG_PASSWORD":
-            toast.error("Incorrect room password.");
-            break;
-          case "RATE_LIMITED":
-            toast.error("You are sending messages too fast.");
-            break;
-          case "INVALID_PAYLOAD":
-            toast.error(`Invalid data: ${message ?? "Check your input"}`);
-            break;
-          default:
-            toast.error(`Error: ${message ?? "Unknown error"}`);
-        }
-        break;
-      }
-
-      case "left":
-        setRoomId(null);
-        break;
+    const { type, payload } = lastMessage;
+    if (type === "roomJoined" || type === "roomCreated") {
+      setRoom({ id: payload.roomId, isProtected: !!payload.isProtected });
+      setRooms(null);
+      setPending(false);
+    } else if (type === "left" || type === "roomLost") {
+      setRoom(null);
+      setRoomKey(null);
+      if (type === "roomLost") toast.error(errors[payload.code] ?? "The room could not reconnect.");
+    } else if (type === "rooms") {
+      setRooms(payload.rooms);
+    } else if (type === "error") {
+      setPending(false);
+      toast.error(errors[payload.code] ?? (payload.code === "INVALID_PAYLOAD"
+        ? "Check your display name and room code." : "Something went wrong. Try again."));
     }
-  }, [lastMessage]);
+  }, [lastMessage, setRoomKey]);
 
-  const createRoom = useCallback(
-    async (password?: string) => {
-      if (!usernameRef.current) {
-        // Username is stored in JoinCreate — we pass it through the payload
-      }
-
-      const payload: Record<string, string> = {
-        username: usernameRef.current || "Guest",
-      };
-
-      if (password) {
-        payload.password = await hashPassword(password);
-      }
-
-      sendMessage({ type: "create", payload });
-    },
-    [sendMessage]
-  );
-
-  const fetchRooms = () => {
-    sendMessage({ type: "rooms", payload: {} });
-  };
-
-  // Track username from JoinCreate
-  const handleUsernameFromJoinCreate = useCallback((name: string) => {
-    setUsername(name);
-    usernameRef.current = name;
-  }, []);
+  useEffect(() => {
+    if (connectionStatus !== "connected") setPending(false);
+  }, [connectionStatus]);
 
   return (
-    <>
-      <main className="flex flex-col items-center p-4">
-        <h1 className="text-4xl font-bold mb-8 flex items-center gap-3">
-          <MessagesSquare className="h-8 w-8" />
-          anon-chat
-        </h1>
-
-        {roomId ? (
-          <ChatRoom
-            key={roomId}
-            roomId={roomId}
-            isProtected={isRoomProtected}
-            connectionStatus={connectionStatus}
-            lastMessage={lastMessage}
-            onSendMessage={(msg) => sendMessage(msg)}
-          />
-        ) : (
-          <JoinCreate
-            connectionStatus={connectionStatus}
-            onCreateRoom={createRoom}
-            sendMessage={sendMessage}
-            initialRoomCode={initialRoomCode}
-          />
-        )}
-
-        {!roomId && (
-          <button
-            className="text-xs mt-2 hover:scale-105 transition"
-            onClick={fetchRooms}
-          >
-            See Available Rooms
-          </button>
-        )}
-      </main>
-
-      {!roomId && rooms.length > 0 && (
-        <AvailableRooms rooms={rooms} sendMessage={sendMessage} />
-      )}
-    </>
+    <main className={room ? "workspace in-room" : "workspace"}>
+      {room ? <ChatRoom key={room.id} roomId={room.id} isProtected={room.isProtected}
+        connectionStatus={connectionStatus} sendMessage={sendMessage} subscribeRoom={subscribeRoom} /> :
+        <JoinCreate connectionStatus={connectionStatus} pending={pending} invitation={invitation}
+          rooms={rooms} onBrowse={() => sendMessage({ type: "rooms", payload: {} })}
+          onSubmit={(type, payload, key) => {
+            if (sendMessage({ type, payload })) {
+              setRoomKey(key);
+              setPending(true);
+            } else toast.error("Chat is reconnecting.");
+          }} />}
+    </main>
   );
 }

@@ -1,175 +1,120 @@
 "use client";
-import { useState, useCallback, useEffect } from "react";
-import { useRoomId } from "../hooks/useRoomId";
-import { CopyIcon, Lock } from "lucide-react";
+
+import { useEffect, useState } from "react";
+import { ArrowRight, Headphones, Images, Lock, MessagesSquare, Video } from "lucide-react";
 import { toast } from "sonner";
 import { useEncryption } from "../context/EncryptionContext";
-import { WebSocketMessage } from "../hooks/useWebSocket";
+import type { ConnectionStatus } from "../hooks/useWebSocket";
+import type { Room } from "../page";
+import AvailableRooms from "./AvailableRooms";
 
-interface JoinCreateProps {
-  connectionStatus: string;
-  onCreateRoom: (password?: string) => void;
-  sendMessage: (msg: WebSocketMessage) => void;
-  initialRoomCode?: string;
+type Props = {
+  connectionStatus: ConnectionStatus;
+  pending: boolean;
+  invitation?: { id: string; key: Uint8Array | null };
+  rooms: Room[] | null;
+  onBrowse: () => void;
+  onSubmit: (type: "join" | "create", payload: Record<string, string>, key: Uint8Array | null) => void;
+};
+
+async function hashPassword(password: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(password));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function hashPassword(pw: string): Promise<string> {
-  const buf = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(pw)
-  );
-  return Array.from(new Uint8Array(buf))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-export default function JoinCreate({
-  connectionStatus,
-  onCreateRoom,
-  sendMessage,
-  initialRoomCode,
-}: JoinCreateProps) {
-  const [roomCode, setRoomCode] = useState(initialRoomCode || "");
+export default function JoinCreate({ connectionStatus, pending, invitation, rooms, onBrowse, onSubmit }: Props) {
+  const [mode, setMode] = useState<"join" | "create">("create");
   const [username, setUsername] = useState("");
+  const [roomId, setRoomId] = useState("");
   const [password, setPassword] = useState("");
-  const [createPassword, setCreatePassword] = useState("");
-  const { currentRoomId } = useRoomId();
-  const { roomKey, generateKey, setRoomKey, keyToBase64, deriveKeyFromPassword } = useEncryption();
+  const [protectedRoom, setProtectedRoom] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const { generateKey, deriveKeyFromPassword } = useEncryption();
+  const connected = connectionStatus === "connected";
 
   useEffect(() => {
-    if (initialRoomCode) {
-      setRoomCode(initialRoomCode);
-    }
-  }, [initialRoomCode]);
+    if (!invitation) return;
+    setMode("join");
+    setRoomId(invitation.id);
+  }, [invitation]);
 
-  const handleJoinRoom = useCallback(async () => {
-    if (!roomCode) {
-      return toast.error("Room Code required");
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = username.trim();
+    const code = roomId.trim();
+    if (!connected || pending || preparing) return;
+    if (!name) {
+      toast.error("Enter a display name.");
+      return;
     }
-    if (!username) {
-      return toast.error("Username required");
+    if (mode === "join" && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(code)) {
+      toast.error("Enter the full room code from your invite link.");
+      return;
     }
-
-    const payload: Record<string, string> = {
-      username,
-      roomId: roomCode,
-    };
-
-    if (password) {
-      payload.password = await hashPassword(password);
-      // Derive E2EE key from password if not already set via URL
-      if (!roomKey) {
-        const derivedKey = await deriveKeyFromPassword(password);
-        setRoomKey(derivedKey);
+    setPreparing(true);
+    try {
+      const payload: Record<string, string> = { username: name };
+      let key = mode === "join" && code === invitation?.id ? invitation.key : null;
+      if (mode === "join") payload.roomId = code.toLowerCase();
+      if (password) {
+        payload.password = await hashPassword(password);
+        key ??= await deriveKeyFromPassword(password);
+      } else if (mode === "create") {
+        key = generateKey();
       }
+      onSubmit(mode, payload, key);
+    } catch {
+      toast.error("Couldn’t prepare the room. Try again.");
+    } finally {
+      setPreparing(false);
     }
+  }
 
-    sendMessage({ type: "join", payload });
-  }, [roomCode, username, password, sendMessage, roomKey, deriveKeyFromPassword, setRoomKey]);
+  function showMode(next: "join" | "create") {
+    if (next !== mode) setPassword("");
+    setMode(next);
+  }
 
-  const handleCreateRoom = useCallback(async () => {
-    if (!username) {
-      return toast.error("Username required to create a room");
-    }
-
-    // Generate or derive E2EE key
-    let key: Uint8Array;
-    if (createPassword) {
-      key = await deriveKeyFromPassword(createPassword);
-    } else {
-      key = generateKey();
-    }
-    setRoomKey(key);
-
-    onCreateRoom(createPassword || undefined);
-  }, [username, createPassword, generateKey, deriveKeyFromPassword, setRoomKey, onCreateRoom]);
-
-  const copyToClipboard = () => {
-    // Build full URL with encryption key in the hash
-    if (typeof window !== "undefined" && currentRoomId) {
-      let url = `${window.location.origin}?room=${currentRoomId}`;
-      if (roomKey) {
-        url += `#key=${keyToBase64(roomKey)}`;
-      }
-      navigator.clipboard.writeText(url);
-      toast.success("Room link with encryption key copied!");
-    }
-  };
-
-  return (
-    <div className="space-y-4 w-[40vw] max-sm:w-full">
-      <div className="text-sm">Connection status: {connectionStatus}</div>
-
-      {/* Join Room */}
-      <div className="flex flex-col space-y-2 pb-4">
-        <input
-          type="text"
-          placeholder="Room Code"
-          value={roomCode}
-          onChange={(e) => setRoomCode(e.target.value)}
-          className="border border-gray-300 dark:border-gray-800 bg-transparent text-gray-900 dark:text-gray-100 h-11 px-5 rounded-xl text-[15px] focus:outline-none focus:ring-2 focus:ring-brand-500 transition-all placeholder:text-gray-500"
-        />
-        <input
-          type="text"
-          placeholder="Username"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          className="border border-gray-300 dark:border-gray-800 bg-transparent text-gray-900 dark:text-gray-100 h-11 px-5 rounded-xl text-[15px] focus:outline-none focus:ring-2 focus:ring-brand-500 transition-all placeholder:text-gray-500"
-        />
-        <input
-          type="password"
-          placeholder="Room Password (if protected)"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          className="border border-gray-300 dark:border-gray-800 bg-transparent text-gray-900 dark:text-gray-100 h-11 px-5 rounded-xl text-[15px] focus:outline-none focus:ring-2 focus:ring-brand-500 transition-all placeholder:text-gray-500"
-        />
-        <button
-          onClick={handleJoinRoom}
-          className="border-2 border-brand-500 hover:bg-brand-500 text-brand-600 hover:text-white dark:border-brand-600 dark:text-brand-500 dark:hover:bg-brand-600 dark:hover:text-white font-medium py-2.5 px-4 rounded-xl transition-all duration-300 active:scale-[0.98]"
-          disabled={connectionStatus !== "connected"}
-        >
-          Join Room
-        </button>
-      </div>
-
-      <hr className="opacity-30 dark:opacity-100 rounded-full dark:bg-gray-950" />
-
-      {/* Create Room */}
-      <div className="pt-4 text-center space-y-2">
-        <input
-          type="password"
-          placeholder="Set Room Password (optional)"
-          value={createPassword}
-          onChange={(e) => setCreatePassword(e.target.value)}
-          className="w-full border border-gray-300 dark:border-gray-800 bg-transparent text-gray-900 dark:text-gray-100 h-11 px-5 rounded-xl text-[15px] focus:outline-none focus:ring-2 focus:ring-brand-500 transition-all placeholder:text-gray-500"
-        />
-        <button
-          onClick={handleCreateRoom}
-          className="bg-brand-600 hover:bg-brand-700 w-full text-white font-medium py-2.5 px-4 rounded-xl transition-all duration-300 active:scale-[0.98] shadow-md shadow-brand-500/20"
-          disabled={connectionStatus !== "connected"}
-        >
-          Create Room
-        </button>
-
-        {currentRoomId && (
-          <div className="mt-2 p-2 rounded flex flex-col">
-            <span className="opacity-70 text-sm">
-              Share this link to invite others (includes encryption key)
-            </span>
-
-            <div
-              className="flex justify-center items-center space-x-1 mt-1 cursor-pointer"
-              onClick={copyToClipboard}
-            >
-              <Lock className="h-3 w-3 text-green-600" />
-              <span className="text-xl font-semibold">
-                {currentRoomId.slice(0, 8)}…
-              </span>
-              <CopyIcon className="h-4 w-4" />
-            </div>
-          </div>
-        )}
-      </div>
+  return <>
+    <div className="lobby">
+      <section className="lobby-intro">
+        <div className="intro-mark"><MessagesSquare size={29} strokeWidth={1.7} /></div>
+        <h1>Anonymous chat.<br /><span>Just share a room.</span></h1>
+        <p>Talk with a friend or a group. Pick a display name and invite people with a link.</p>
+        <div className="features">
+          <span><Headphones size={16} /> Voice</span>
+          <span><Video size={17} /> Video</span>
+          <span><Images size={16} /> Images</span>
+        </div>
+      </section>
+      <section className="lobby-card" id="room-form">
+        <div className="lobby-card-header">
+          <h2>{mode === "create" ? "Start a room" : "Join a room"}</h2>
+          <span className="connection" role="status"><i className={connected ? "status-dot online" : "status-dot"} />{connected ? "Online" : "Connecting"}</span>
+        </div>
+        <div className="mode-picker" aria-label="Room action">
+          <button type="button" disabled={pending || preparing} aria-pressed={mode === "create"} onClick={() => showMode("create")}>Create room</button>
+          <button type="button" disabled={pending || preparing} aria-pressed={mode === "join"} onClick={() => showMode("join")}>Join room</button>
+        </div>
+        <form className="lobby-form" onSubmit={submit}>
+          <label>Display name<input name="username" placeholder="e.g. Bluejay" autoComplete="off" value={username} onChange={event => setUsername(event.target.value)} maxLength={30} required /></label>
+          {mode === "join" && <label>Room code<input name="room" placeholder="Paste the room code" value={roomId} onChange={event => setRoomId(event.target.value)} autoComplete="off" required /></label>}
+          {mode === "join" || protectedRoom ? <label>{mode === "join" ? "Password (if required)" : "Room password"}
+            <input type="password" autoComplete={mode === "join" ? "current-password" : "new-password"} placeholder="Enter room password" value={password} onChange={event => setPassword(event.target.value)} maxLength={100} required={mode === "create"} />
+          </label> : <button type="button" className="password-option" onClick={() => setProtectedRoom(true)}><Lock size={15} /> Add a room password</button>}
+          <button type="submit" className="button primary room-submit" disabled={!connected || pending || preparing}>
+            {pending || preparing ? "Opening room…" : mode === "create" ? "Create room" : "Join room"}
+            <ArrowRight size={18} />
+          </button>
+        </form>
+        <button type="button" className="browse" disabled={!connected || pending} onClick={onBrowse}>Browse active rooms</button>
+      </section>
     </div>
-  );
+    {rooms && <AvailableRooms rooms={rooms} onSelect={room => {
+      showMode("join");
+      setRoomId(room.id);
+      document.getElementById("room-form")?.scrollIntoView({ block: "center", behavior: "smooth" });
+      document.querySelector<HTMLInputElement>("#room-form input[name=username]")?.focus({ preventScroll: true });
+    }} />}
+  </>;
 }

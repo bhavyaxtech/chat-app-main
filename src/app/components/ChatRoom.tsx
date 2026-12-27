@@ -1,463 +1,357 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
-import { WebSocketMessage } from "../hooks/useWebSocket";
+import dynamic from "next/dynamic";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowDown, ImagePlus, Link2, Lock, LogOut, MessageCircle, Phone, Send, Users, Video, X } from "lucide-react";
 import { toast } from "sonner";
-import { CopyIcon, Lock, ShieldAlert, ImageIcon, Send } from "lucide-react";
-import { useUserId } from "../hooks/useUserId";
-import { useEncryption } from "../context/EncryptionContext";
-import imageCompression from "browser-image-compression";
 import nacl from "tweetnacl";
+import { useEncryption } from "../context/EncryptionContext";
+import { useUserId } from "../hooks/useUserId";
+import { useRoomCall, type Participant } from "../hooks/useRoomCall";
+import type { ConnectionStatus, WebSocketMessage } from "../hooks/useWebSocket";
 
-interface ChatRoomProps {
-  roomId: string;
-  isProtected?: boolean;
-  connectionStatus: string;
-  lastMessage: WebSocketMessage | null;
-  onSendMessage: (msg: WebSocketMessage) => void;
-}
+const CallPanel = dynamic(() => import("./CallPanel"), { ssr: false });
+const allowedTypes = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
-interface Message {
-  id?: string;
+type Message = {
+  id: string;
+  clientId?: string;
+  optimistic?: boolean;
   username: string;
-  message?: string;
   user_id: string;
+  message?: string;
   image?: string;
-  isSelf?: boolean;
-}
+  sent_at?: number;
+};
 
-const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+type HistoryMessage = Omit<Message, "message" | "image"> & { content: string; type: "chat" | "image" };
+type Props = {
+  roomId: string;
+  isProtected: boolean;
+  connectionStatus: ConnectionStatus;
+  sendMessage: (message: WebSocketMessage) => boolean;
+  subscribeRoom: (listener: (message: WebSocketMessage) => void) => () => void;
+};
 
-function encodeUTF8(str: string): Uint8Array {
-  return new TextEncoder().encode(str);
-}
-
-function encodeBase64(arr: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < arr.length; i++) {
-    binary += String.fromCharCode(arr[i]);
-  }
-  return btoa(binary);
-}
-
-function decodeBase64(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
+function decodeBase64(value: string) {
+  const decoded = atob(value);
+  const bytes = new Uint8Array(decoded.length);
+  for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i);
   return bytes;
 }
 
-function encrypt(text: string, key: Uint8Array): string {
+function encodeBase64(value: Uint8Array) {
+  const parts: string[] = [];
+  for (let i = 0; i < value.length; i += 8192) {
+    parts.push(String.fromCharCode(...value.subarray(i, i + 8192)));
+  }
+  return btoa(parts.join(""));
+}
+
+function encrypt(value: string, key: Uint8Array) {
   const nonce = nacl.randomBytes(nacl.secretbox.nonceLength);
-  const box = nacl.secretbox(encodeUTF8(text), nonce, key);
+  const box = nacl.secretbox(new TextEncoder().encode(value), nonce, key);
   return encodeBase64(nonce) + ":" + encodeBase64(box);
 }
 
-function decrypt(payload: string, key: Uint8Array): string | null {
+function readContent(value: string, key: Uint8Array | null) {
+  const separator = value.indexOf(":");
+  if (separator !== 32 || !/^[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(value)) return value;
+  if (!key) return "Open the original invite link to view this message.";
   try {
-    const [nonceB64, boxB64] = payload.split(":");
-    if (!nonceB64 || !boxB64) return null;
-    const opened = nacl.secretbox.open(
-      decodeBase64(boxB64),
-      decodeBase64(nonceB64),
-      key
-    );
-    return opened ? new TextDecoder().decode(opened) : null;
+    const nonce = decodeBase64(value.slice(0, separator));
+    const box = decodeBase64(value.slice(separator + 1));
+    const content = nacl.secretbox.open(box, nonce, key);
+    if (content) return new TextDecoder().decode(content);
   } catch {
-    return null;
+    // Treat unreadable ciphertext like a mismatched room key.
   }
+  return "This room key couldn’t open the message.";
 }
 
-function isEncryptedPayload(str: string): boolean {
-  return typeof str === "string" && /^[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(str);
-}
+const MessageBubble = memo(function MessageBubble({ message, mine, roomKey, onImage }: {
+  message: Message; mine: boolean; roomKey: Uint8Array | null; onImage: (image: string) => void;
+}) {
+  const content = readContent(message.image ?? message.message ?? "", roomKey);
+  const image = message.image && /^data:image\/(jpeg|png|gif|webp);base64,/.test(content);
 
-export default function ChatRoom({
-  roomId,
-  isProtected,
-  connectionStatus,
-  lastMessage,
-  onSendMessage,
-}: ChatRoomProps) {
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [inputMessage, setInputMessage] = useState("");
-  const [typingUser, setTypingUser] = useState<string | null>(null);
+  return <article className={mine ? "message mine" : "message"}>
+    <div className="message-meta">
+      <strong>{mine ? "You" : message.username}</strong>
+      {message.sent_at && <time>{timeFormat.format(message.sent_at)}</time>}
+    </div>
+    {image
+      ? <button className="message-image" type="button" onClick={() => onImage(content)} aria-label="Open shared image">
+          <img src={content} alt="Shared image" loading="lazy" decoding="async" />
+        </button>
+      : <div className="message-text">{content}</div>}
+  </article>;
+});
 
-  const chatBoxRef = useRef<HTMLDivElement | null>(null);
-  const seenIds = useRef<Set<string>>(new Set());
+export default function ChatRoom({ roomId, isProtected, connectionStatus, sendMessage, subscribeRoom }: Props) {
   const { userId } = useUserId();
-  const { roomKey } = useEncryption();
+  const { roomKey, keyToBase64 } = useEncryption();
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [members, setMembers] = useState<Participant[] | null>(null);
+  const [selectedPeer, setSelectedPeer] = useState("");
+  const [text, setText] = useState("");
+  const [typing, setTyping] = useState("");
+  const [attachment, setAttachment] = useState<{ file: File; preview: string } | null>(null);
+  const [sending, setSending] = useState(false);
+  const [showLatest, setShowLatest] = useState(false);
+  const [image, setImage] = useState<string | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const atBottom = useRef(true);
+  const lastTyping = useRef(0);
+  const typingTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const mounted = useRef(false);
+  const connected = connectionStatus === "connected";
+  const call = useRoomCall(roomId, connectionStatus, sendMessage);
+  const { onSignal, onPeerLeft, finish } = call;
+  const peers = members?.filter(member => member.id !== userId) ?? [];
+  const peer = peers.find(member => member.id === selectedPeer) ?? peers[0];
 
-  // Process incoming messages
   useEffect(() => {
-    if (!lastMessage) return;
-
-    switch (lastMessage.type) {
-      case "chat": {
-        const msg = lastMessage.payload;
-        if (msg.id && seenIds.current.has(msg.id)) return;
-        if (msg.id) seenIds.current.add(msg.id);
-
-        let displayMessage = msg.message;
-        if (displayMessage && isEncryptedPayload(displayMessage)) {
-          if (roomKey) {
-            const decrypted = decrypt(displayMessage, roomKey);
-            displayMessage = decrypted ?? "[encrypted message — key mismatch]";
-          } else {
-            displayMessage = "[encrypted message — no key]";
-          }
-        }
-
-        setMessages((prev) => [
-          ...prev,
-          {
-            ...msg,
-            message: displayMessage,
-            isSelf: msg.user_id === userId,
-          },
-        ]);
-        break;
-      }
-
-      case "image": {
-        const msg = lastMessage.payload;
-        if (msg.id && seenIds.current.has(msg.id)) return;
-        if (msg.id) seenIds.current.add(msg.id);
-
-        let displayImage = msg.image;
-        if (displayImage && isEncryptedPayload(displayImage)) {
-          if (roomKey) {
-            const decrypted = decrypt(displayImage, roomKey);
-            displayImage = decrypted ?? "[encrypted image — key mismatch]";
-          } else {
-            displayImage = "[encrypted image — no key]";
-          }
-        }
-
-        setMessages((prev) => [
-          ...prev,
-          {
-            ...msg,
-            image: displayImage,
-            isSelf: msg.user_id === userId,
-          },
-        ]);
-        break;
-      }
-
-      case "history": {
-        const history = lastMessage.payload;
-        if (!Array.isArray(history)) break;
-
-        const mapped: Message[] = history.map(
-          (m: {
-            id: string;
-            user_id: string;
-            username: string;
-            type: string;
-            content: string;
-          }) => {
-            const isSelf = m.user_id === userId;
-            let content = m.content;
-
-            if (content && isEncryptedPayload(content)) {
-              if (roomKey) {
-                const decrypted = decrypt(content, roomKey);
-                if (decrypted !== null) {
-                  content = decrypted;
-                } else {
-                  content = m.type === "image" ? "[encrypted image — key mismatch]" : "[encrypted message — key mismatch]";
-                }
-              } else {
-                content = m.type === "image" ? "[encrypted image — no key]" : "[encrypted message — no key]";
-              }
-            }
-
-            if (m.type === "image") {
-              return {
-                id: m.id,
-                username: isSelf ? "You" : m.username,
-                user_id: m.user_id,
-                image: content,
-                isSelf,
-              };
-            }
-            return {
-              id: m.id,
-              username: isSelf ? "You" : m.username,
-              user_id: m.user_id,
-              message: content,
-              isSelf,
-            };
-          }
-        );
-
-        // Add all history IDs to seen set
-        mapped.forEach((m) => {
-          if (m.id) seenIds.current.add(m.id);
-        });
-
-        setMessages(mapped);
-        break;
-      }
-
-      case "typing": {
-        if (lastMessage.payload.user_id !== userId) {
-          setTypingUser(lastMessage.payload.username);
-          setTimeout(() => setTypingUser(null), 1000);
-        }
-        break;
-      }
-
-      case "error": {
-        const { code, message } = lastMessage.payload;
-        switch (code) {
-          case "ROOM_NOT_FOUND":
-            toast.error("Room not found.");
-            break;
-          case "ROOM_FULL":
-            toast.error("This room is full (50 users max).");
-            break;
-          case "WRONG_PASSWORD":
-            toast.error("Incorrect room password.");
-            break;
-          case "RATE_LIMITED":
-            toast.error("You are sending messages too fast.");
-            break;
-          default:
-            toast.error(`Error: ${message ?? "Unknown error"}`);
-        }
-        break;
-      }
-    }
-  }, [lastMessage, userId, roomKey]);
-
-  // Auto-scroll
-  useEffect(() => {
-    if (chatBoxRef.current) {
-      chatBoxRef.current.scrollTop = chatBoxRef.current.scrollHeight;
-    }
-  }, [messages]);
-
-  const handleTyping = () => {
-    onSendMessage({ type: "typing", payload: { roomId } });
-  };
-
-  const handleSendMessage = () => {
-    if (!inputMessage.trim()) return;
-
-    const myMsg: Message = {
-      username: "You",
-      message: inputMessage,
-      user_id: userId,
-      isSelf: true,
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(typingTimer.current);
     };
-    setMessages((prev) => [...prev, myMsg]);
+  }, []);
 
-    // Encrypt if key exists
-    const outMessage = roomKey
-      ? encrypt(inputMessage, roomKey)
-      : inputMessage;
-
-    onSendMessage({
-      type: "chat",
-      payload: { message: outMessage, roomId },
-    });
-
-    setInputMessage("");
-  };
-
-  const handleImageUpload = useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-
-      if (!ALLOWED_TYPES.includes(file.type)) {
-        toast.error("Only JPEG, PNG, GIF, and WebP images are allowed.");
-        e.target.value = "";
-        return;
-      }
-
-      try {
-        const compressed = await imageCompression(file, {
-          maxSizeMB: 1,
-          maxWidthOrHeight: 1280,
-          useWebWorker: true,
-        });
-
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const base64 = reader.result as string;
-
-          const myImg: Message = {
-            username: "You",
-            user_id: userId,
-            image: base64,
-            isSelf: true,
-          };
-          setMessages((prev) => [...prev, myImg]);
-
-          const outData = roomKey ? encrypt(base64, roomKey) : base64;
-
-          onSendMessage({
-            type: "image",
-            payload: { data: outData, roomId },
+  useEffect(() => subscribeRoom(({ type, payload }) => {
+    switch (type) {
+      case "roomMembers":
+        if (payload.roomId === roomId) setMembers(payload.users);
+        break;
+      case "callSignal":
+        if (payload.roomId === roomId) void onSignal(payload);
+        break;
+      case "error":
+        finish(false, payload.message);
+        break;
+      case "userLeft":
+        onPeerLeft(payload.user_id);
+        break;
+      case "typing":
+        clearTimeout(typingTimer.current);
+        setTyping(payload.username);
+        typingTimer.current = setTimeout(() => setTyping(""), 1500);
+        break;
+      case "history":
+        if (Array.isArray(payload)) {
+          setMessages(previous => {
+            const byId = new Map(previous.map(message => [message.id, message]));
+            for (const { content, type: kind, ...message } of payload as HistoryMessage[]) {
+              byId.set(message.id, kind === "image" ? { ...message, image: content } : { ...message, message: content });
+            }
+            return [...byId.values()].sort((a, b) => (a.sent_at ?? 0) - (b.sent_at ?? 0)).slice(-100);
           });
-        };
-        reader.readAsDataURL(compressed);
-      } catch {
-        toast.error("Image compression failed. Try a smaller image.");
-      }
-
-      e.target.value = "";
-    },
-    [roomId, userId, onSendMessage, roomKey]
-  );
-
-  const handleCopy = () => {
-    // Copy full URL with encryption key hash if available
-    if (typeof window !== "undefined") {
-      const url = `${window.location.origin}?room=${roomId}`;
-      navigator.clipboard.writeText(url);
-      toast.success("Room link copied!");
-    } else {
-      navigator.clipboard.writeText(roomId);
-      toast.success("Room Code Copied!");
+        }
+        break;
+      case "chat":
+      case "image":
+        setMessages(previous => {
+          // Reconcile the server ID with the optimistic bubble when a new server acknowledges it.
+          const index = previous.findIndex(item => item.id === payload.id || item.id === payload.clientId);
+          if (index === -1) return [...previous, payload].slice(-100);
+          return previous.map((item, i) => i === index ? payload : item);
+        });
+        break;
     }
-  };
+  }), [finish, onPeerLeft, onSignal, roomId, subscribeRoom]);
 
-  if (connectionStatus === "connecting")
-    return (
-      <div className="text-amber-600 font-medium animate-pulse">
-        Connecting…
-      </div>
-    );
+  useEffect(() => () => {
+    if (attachment) URL.revokeObjectURL(attachment.preview);
+  }, [attachment]);
+
+  useEffect(() => {
+    if (image) dialog.current?.showModal();
+  }, [image]);
+
+  const scrollToLatest = useCallback(() => {
+    if (list.current) list.current.scrollTop = list.current.scrollHeight;
+    atBottom.current = true;
+    setShowLatest(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (atBottom.current) scrollToLatest();
+  }, [messages, typing, scrollToLatest]);
+
+  useEffect(() => {
+    const content = list.current?.firstElementChild;
+    if (!content) return;
+    const observer = new ResizeObserver(() => {
+      if (atBottom.current) scrollToLatest();
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [scrollToLatest]);
+
+  function chooseImage(file?: File) {
+    if (!file) return;
+    if (!allowedTypes.includes(file.type)) {
+      toast.error("Choose a JPEG, PNG, GIF, or WebP image.");
+      return;
+    }
+    if (file.size > 12 * 1024 * 1024) {
+      toast.error("Choose an image under 12 MB.");
+      return;
+    }
+    setAttachment({ file, preview: URL.createObjectURL(file) });
+  }
+
+  function sendContent(kind: "chat" | "image", content: string) {
+    const outgoing = roomKey ? encrypt(content, roomKey) : content;
+    const clientId = crypto.randomUUID();
+    const sent = sendMessage({
+      type: kind,
+      payload: { roomId, clientId, [kind === "chat" ? "message" : "data"]: outgoing },
+    });
+    if (!sent) {
+      toast.error("Chat is reconnecting. Try again once you’re online.");
+      return false;
+    }
+    atBottom.current = true;
+    setMessages(previous => [...previous, {
+      id: clientId, username: "You", user_id: userId, sent_at: Date.now(), optimistic: true,
+      [kind === "chat" ? "message" : "image"]: outgoing,
+    }].slice(-100));
+    return true;
+  }
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!connected || sending) return;
+    const message = text.trim();
+    if (new TextEncoder().encode(message).length > (roomKey ? 1400 : 2000)) {
+      toast.error("This message is too long. Split it into shorter messages.");
+      return;
+    }
+    if (attachment) {
+      setSending(true);
+      try {
+        const { default: compress } = await import("browser-image-compression");
+        const file = attachment.file;
+        const compressed = file.type === "image/gif" ? file : await compress(file, {
+          maxSizeMB: 0.85, maxWidthOrHeight: 1440, useWebWorker: true,
+        });
+        if (compressed.size > 1_100_000) {
+          toast.error("This image is too large to send. Try a smaller image.");
+          return;
+        }
+        const data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = reject;
+          reader.readAsDataURL(compressed);
+        });
+        if (!mounted.current || !sendContent("image", data)) return;
+        setAttachment(null);
+      } catch {
+        if (mounted.current) toast.error("Couldn’t prepare the image. Try another file.");
+        return;
+      } finally {
+        if (mounted.current) setSending(false);
+      }
+    }
+    if (message && sendContent("chat", message)) setText("");
+  }
+
+  async function invite() {
+    const url = new URL("/", window.location.origin);
+    url.searchParams.set("room", roomId);
+    if (roomKey) url.hash = new URLSearchParams({ key: keyToBase64(roomKey) }).toString();
+    try {
+      await navigator.clipboard.writeText(url.href);
+      toast.success("Invite link copied.");
+    } catch {
+      toast.error("Couldn’t copy the invite link.");
+    }
+  }
 
   return (
-    <div className="w-full max-w-2xl">
-      {/* Header */}
-      <div className="flex justify-between items-center px-4 py-2 border rounded-lg">
-        <div className="flex items-center gap-2">
-          <h2>Room: {roomId.slice(0, 8)}…</h2>
-          {roomKey ? (
-            <span className="flex items-center gap-1 text-green-600 text-xs">
-              <Lock className="h-3 w-3" /> Encrypted
-            </span>
-          ) : isProtected ? (
-            <span className="flex items-center gap-1 text-red-500 text-xs" title="Missing encryption key">
-              <ShieldAlert className="h-3 w-3" /> Missing E2E Key
-            </span>
-          ) : (
-            <span className="flex items-center gap-1 text-amber-600 text-xs">
-              <ShieldAlert className="h-3 w-3" /> Unencrypted
-            </span>
-          )}
-        </div>
-        <CopyIcon
-          className="h-4 w-4 cursor-pointer hover:scale-110 transition"
-          onClick={handleCopy}
-        />
-      </div>
-
-      {/* Chat */}
-      <div className="pt-6">
-        <div
-          ref={chatBoxRef}
-          className="h-[60vh] overflow-y-auto flex flex-col space-y-3 pb-5"
-        >
-          {messages.map((msg, i) => {
-            const mine = msg.isSelf || msg.user_id === userId;
-            const isKeyMismatch =
-              msg.message === "[encrypted message — key mismatch]";
-
-            return (
-              <div
-                key={msg.id ?? i}
-                className={`flex flex-col ${mine ? "items-end" : "items-start"}`}
-              >
-                <span className="text-xs opacity-60">
-                  {mine ? "You" : msg.username}
-                </span>
-
-                {msg.image ? (
-                  msg.image.startsWith("data:image/") ? (
-                    <img
-                      src={msg.image}
-                      alt="Shared chat image"
-                      className="max-w-[200px] rounded-lg shadow"
-                    />
-                  ) : (
-                    <span
-                      className={`px-4 py-2.5 rounded-2xl max-w-[75%] shadow-sm break-words text-[15px] italic text-gray-400 bg-gray-100 dark:bg-zinc-800`}
-                    >
-                      {msg.image}
-                    </span>
-                  )
-                ) : (
-                  <span
-                    className={`px-4 py-2.5 rounded-2xl max-w-[75%] shadow-sm break-words text-[15px] ${msg.message?.startsWith("[encrypted")
-                      ? "italic text-gray-400 bg-gray-100 dark:bg-zinc-800"
-                      : mine
-                        ? "bg-brand-600 text-white rounded-br-sm"
-                        : "bg-gray-100 dark:bg-zinc-900 text-gray-900 dark:text-gray-100 border border-gray-200 dark:border-zinc-800 rounded-bl-sm"
-                      }`}
-                  >
-                    {msg.message}
-                  </span>
-                )}
-              </div>
-            );
-          })}
-
-          {/* typing */}
-          {typingUser && (
-            <div className="text-sm text-gray-500 italic flex items-center gap-1">
-              {typingUser} is typing
-              <span className="animate-pulse">...</span>
+    <section className="chat-shell">
+      <header className="room-header">
+        <div className="room-title">
+          <span className="room-icon"><MessageCircle size={23} /></span>
+          <div><h1>Room {roomId.slice(0, 8)}</h1>
+            <div className="room-meta">
+              <span className={connected ? "status-dot online" : "status-dot"} />
+              <span className="presence-text">{connected ? members ? `${members.length} online` : "Online" : "Reconnecting"}</span>
+              {roomKey || isProtected ? <span><Lock size={12} /> {roomKey ? "Encrypted chat" : "Password protected"}</span> : null}
             </div>
-          )}
+          </div>
         </div>
-
-        {/* Input */}
-        <div className="flex items-center space-x-2 mt-3 p-2 bg-gray-50 dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-2xl">
-          <input
-            type="file"
-            id="imgUpload"
-            className="hidden"
-            accept="image/jpeg,image/png,image/gif,image/webp"
-            onChange={handleImageUpload}
-          />
-
-          <label
-            htmlFor="imgUpload"
-            className="p-2 text-gray-500 hover:text-brand-600 hover:bg-brand-50 dark:hover:bg-brand-900/30 rounded-full cursor-pointer transition-colors"
-          >
-            <ImageIcon className="h-5 w-5" />
-          </label>
-
-          <input
-            type="text"
-            value={inputMessage}
-            onChange={(e) => {
-              setInputMessage(e.target.value);
-              handleTyping();
-            }}
-            onKeyUp={(e) => e.key === "Enter" && handleSendMessage()}
-            className="flex-1 bg-transparent border-none px-2 h-10 text-gray-900 dark:text-white focus:outline-none placeholder:text-gray-500 text-[15px]"
-            placeholder="Type a message..."
-          />
-
-          <button
-            onClick={handleSendMessage}
-            disabled={!inputMessage.trim()}
-            className="p-2 bg-brand-600 hover:bg-brand-700 disabled:bg-gray-300 disabled:dark:bg-zinc-800 disabled:cursor-not-allowed text-white rounded-full transition-all duration-300 active:scale-95 shadow-sm"
-          >
-            <Send className="h-4 w-4" />
-          </button>
+        <div className="room-actions">
+          <button type="button" className="button subtle invite" onClick={() => void invite()} aria-label="Copy invite link"><Link2 size={17} /><span>Invite</span></button>
+          <button type="button" className="icon-button" disabled={!connected} onClick={() => { finish(); sendMessage({ type: "leave", payload: { roomId } }); }} aria-label="Leave room" title="Leave room"><LogOut size={18} /></button>
+        </div>
+      </header>
+      {members && <div className="room-toolbar">
+        <div className="participants">
+          <Users size={17} aria-hidden />
+          {peer ? <select aria-label="Call participant" value={peer.id} onChange={event => setSelectedPeer(event.target.value)}>
+            {peers.map(member => <option key={member.id} value={member.id}>{member.username}</option>)}
+          </select> : <span>Invite someone to start a call</span>}
+        </div>
+        <div className="room-actions">
+          <button type="button" className="icon-button" aria-label="Voice call" title="Voice call" disabled={!peer || !connected || !!call.call} onClick={() => peer && void call.start(peer, "voice")}><Phone size={17} /></button>
+          <button type="button" className="icon-button" aria-label="Video call" title="Video call" disabled={!peer || !connected || !!call.call} onClick={() => peer && void call.start(peer, "video")}><Video size={19} /></button>
+        </div>
+      </div>}
+      {call.call && <CallPanel session={call} />}
+      <div className="chat-log" ref={list} role="log" aria-label="Room messages" onScroll={event => {
+        const view = event.currentTarget;
+        atBottom.current = view.scrollHeight - view.clientHeight - view.scrollTop < 64;
+        setShowLatest(!atBottom.current);
+      }}>
+        <div className="message-list">
+          {!messages.length && <div className="chat-empty"><span className="room-icon"><MessageCircle size={23} /></span><strong>Start the conversation</strong><span>Send a message or share an image.</span></div>}
+          {messages.map(message => <MessageBubble key={message.clientId ?? message.id} message={message} mine={message.user_id === userId || !!message.optimistic} roomKey={roomKey} onImage={setImage} />)}
         </div>
       </div>
-    </div>
+      {showLatest && <button type="button" className="button subtle latest" onClick={scrollToLatest}><ArrowDown size={16} /> Latest messages</button>}
+      <footer className="chat-footer">
+        <div className="typing" aria-live="polite">{typing ? `${typing} is typing…` : ""}</div>
+        <form onSubmit={submit}>
+          {attachment && <div className="attachment">
+            <img src={attachment.preview} alt="Attachment preview" />
+            <span>{attachment.file.name}</span>
+            <button type="button" disabled={sending} className="icon-button" aria-label="Remove attachment" onClick={() => setAttachment(null)}><X size={16} /></button>
+          </div>}
+          <div className="composer">
+            <input type="file" hidden ref={fileInput} accept={allowedTypes.join(",")} onChange={event => {
+              chooseImage(event.target.files?.[0]);
+              event.target.value = "";
+            }} />
+            <button type="button" className="icon-button" aria-label="Attach image" title="Attach image" disabled={!connected || sending} onClick={() => fileInput.current?.click()}><ImagePlus size={21} /></button>
+            <input type="text" aria-label="Message" placeholder="Write a message…" value={text} maxLength={2000} disabled={sending}
+              onPaste={event => {
+                const file = [...event.clipboardData.files].find(item => allowedTypes.includes(item.type));
+                if (file && !sending) { event.preventDefault(); chooseImage(file); }
+              }}
+              onChange={event => {
+                setText(event.target.value);
+                if (connected && Date.now() - lastTyping.current > 1100) {
+                  lastTyping.current = Date.now();
+                  sendMessage({ type: "typing", payload: { roomId } });
+                }
+              }} />
+            <button type="submit" className="icon-button send" aria-label={sending ? "Preparing image" : "Send message"} title="Send message" disabled={!connected || sending || (!text.trim() && !attachment)}><Send size={19} /></button>
+          </div>
+        </form>
+      </footer>
+      <dialog ref={dialog} className="image-dialog" aria-label="Shared image" onClose={() => setImage(null)} onClick={event => {
+        if (event.target === event.currentTarget) dialog.current?.close();
+      }}>
+        <button type="button" className="icon-button" aria-label="Close image" onClick={() => dialog.current?.close()}><X size={20} /></button>
+        {image && <img src={image} alt="Shared image" />}
+      </dialog>
+    </section>
   );
 }

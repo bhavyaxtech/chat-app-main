@@ -20,20 +20,20 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <DarkModeProvider>
-        <UserIdContextProvider>
-          <RoomIdContextProvider>
-            <EncryptionProvider>
-              <body className="bg-white dark:bg-[#0a0a0a] text-gray-900 dark:text-gray-100 transition-colors duration-300 antialiased min-h-screen">
+      <body>
+        <DarkModeProvider>
+          <UserIdContextProvider>
+            <RoomIdContextProvider>
+              <EncryptionProvider>
                 <AppBar />
                 {children}
                 <Analytics />
                 <Toaster />
-              </body>
-            </EncryptionProvider>
-          </RoomIdContextProvider>
-        </UserIdContextProvider>
-      </DarkModeProvider>
+              </EncryptionProvider>
+            </RoomIdContextProvider>
+          </UserIdContextProvider>
+        </DarkModeProvider>
+      </body>
     </html>
   );
 }

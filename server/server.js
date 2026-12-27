@@ -10,6 +10,7 @@ import { saveMessage, getHistory } from "./db.js";
 
 const PORT = Number(process.env.PORT) || 10000;
 const MAX_ROOM_USERS = 50;
+const MAX_HISTORY_BYTES = 6 * 1024 * 1024;
 
 // ── Express ───────────────────────────────────────────────
 const app = express();
@@ -20,7 +21,18 @@ app.use(
 );
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: 2_100_000 });
+const heartbeat = setInterval(() => {
+  for (const socket of wss.clients) {
+    if (!socket.isAlive) {
+      socket.terminate();
+      continue;
+    }
+    socket.isAlive = false;
+    socket.ping();
+  }
+}, 30_000);
+wss.on("close", () => clearInterval(heartbeat));
 
 // ── State: dual-map ───────────────────────────────────────
 const clients = new Map(); // userId -> { ws, username, currentRoomId }
@@ -36,21 +48,42 @@ app.get("/", (_req, res) => res.send("WebSocket Working"));
 // ── Zod schemas ───────────────────────────────────────────
 const schemas = {
   create: z.object({
-    username: z.string().min(1).max(30).trim(),
+    username: z.string().trim().min(1).max(30),
     password: z.string().max(100).optional(),
   }),
   join: z.object({
-    username: z.string().min(1).max(30).trim(),
+    username: z.string().trim().min(1).max(30),
     roomId: z.string().uuid(),
     password: z.string().max(100).optional(),
   }),
   chat: z.object({
     roomId: z.string().uuid(),
     message: z.string().min(1).max(2000).trim(),
+    clientId: z.string().uuid().optional(),
   }),
   image: z.object({
     roomId: z.string().uuid(),
-    data: z.string().max(2_097_152),
+    data: z.string().min(1).max(2_097_152),
+    clientId: z.string().uuid().optional(),
+  }),
+  callSignal: z.object({
+    roomId: z.string().uuid(),
+    targetId: z.string().uuid(),
+    callId: z.string().uuid(),
+    signal: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("invite"), mode: z.enum(["voice", "video"]) }),
+      z.object({ kind: z.enum(["accept", "end"]) }),
+      z.object({ kind: z.enum(["offer", "answer"]), sdp: z.string().min(1).max(32_768) }),
+      z.object({
+        kind: z.literal("ice"),
+        candidate: z.object({
+          candidate: z.string().max(2048),
+          sdpMid: z.string().max(64).nullable().optional(),
+          sdpMLineIndex: z.number().int().min(0).max(64).nullable().optional(),
+          usernameFragment: z.string().max(256).nullable().optional(),
+        }),
+      }),
+    ]),
   }),
   typing: z.object({ roomId: z.string().uuid() }),
   leave: z.object({ roomId: z.string().uuid() }),
@@ -83,6 +116,7 @@ function removeFromAllRooms(userId) {
         payload: { username: client.username, user_id: userId },
       });
       cleanupRoom(roomId);
+      broadcastMembers(roomId);
     }
   }
   client.currentRoomId = null;
@@ -109,18 +143,11 @@ function broadcastToRoom(roomId, senderUserId, message) {
   }
 }
 
-// Broadcast to ALL in room including sender
-function broadcastToRoomAll(roomId, message) {
+function broadcastMembers(roomId) {
   const room = rooms.get(roomId);
   if (!room) return;
-
-  const json = JSON.stringify(message);
-  for (const uid of room.userIds) {
-    const c = clients.get(uid);
-    if (c && c.ws.readyState === c.ws.OPEN) {
-      c.ws.send(json);
-    }
-  }
+  const users = [...room.userIds].map(id => ({ id, username: clients.get(id).username }));
+  broadcastToRoom(roomId, null, { type: "roomMembers", payload: { roomId, users } });
 }
 
 function serializeRooms() {
@@ -145,25 +172,22 @@ wss.on("connection", (ws) => {
   const userId = uuidv4();
   ws.user_id = userId;
   ws.username = "Guest";
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
+  ws.on("error", error => console.error("Socket error:", error.message));
 
   clients.set(userId, { ws, username: "Guest", currentRoomId: null });
   console.log(`Client connected: ${userId}`);
 
   // Rate limiting
   ws.messageCount = 0;
+  ws.signalCount = 0;
   ws.rateLimitTimer = setInterval(() => {
     ws.messageCount = 0;
+    ws.signalCount = 0;
   }, 1000);
 
   ws.on("message", (raw) => {
-    // Rate limit check
-    ws.messageCount++;
-    if (ws.messageCount > 20) {
-      sendError(ws, "RATE_LIMITED", "Rate limit exceeded");
-      ws.close(1008, "Rate limit exceeded");
-      return;
-    }
-
     let message;
     try {
       message = JSON.parse(raw.toString());
@@ -172,11 +196,21 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (!message || typeof message !== "object" || typeof message.type !== "string") {
+      sendError(ws, "INVALID_PAYLOAD", "Invalid message");
+      return;
+    }
+
     const { type, payload } = message;
+    const isCallSignal = type === "callSignal";
+    if (isCallSignal ? ++ws.signalCount > 60 : ++ws.messageCount > 20) {
+      sendError(ws, "RATE_LIMITED", "Rate limit exceeded");
+      return;
+    }
 
     // Validate payload with Zod
     const schema = schemas[type];
-    if (!schema) {
+    if (!Object.hasOwn(schemas, type)) {
       sendError(ws, "INVALID_PAYLOAD", "Unknown message type");
       return;
     }
@@ -204,7 +238,6 @@ wss.on("connection", (ws) => {
 
         rooms.set(roomId, {
           userIds: new Set([userId]),
-          history: [],
           createdAt: Date.now(),
           passwordHash,
         });
@@ -215,6 +248,7 @@ wss.on("connection", (ws) => {
           type: "roomCreated",
           payload: { roomId, user_id: userId, isProtected: !!passwordHash },
         });
+        broadcastMembers(roomId);
         break;
       }
 
@@ -265,11 +299,19 @@ wss.on("connection", (ws) => {
 
         // Send message history to the newly joined client
         try {
-          const history = getHistory.all(roomId).reverse();
-          sendJson(ws, { type: "history", payload: history });
+          const history = [];
+          let bytes = 0;
+          for (const entry of getHistory.iterate(roomId)) {
+            bytes += Buffer.byteLength(entry.content);
+            if (bytes > MAX_HISTORY_BYTES) break;
+            history.push(entry);
+          }
+          sendJson(ws, { type: "history", payload: history.reverse() });
         } catch (e) {
           console.error("Failed to load history:", e);
         }
+
+        broadcastMembers(roomId);
 
         // Notify room that a new user joined
         broadcastToRoom(roomId, userId, {
@@ -288,20 +330,7 @@ wss.on("connection", (ws) => {
       }
 
       case "leave": {
-        const { roomId } = data;
-        const room = rooms.get(roomId);
-        if (room) {
-          room.userIds.delete(userId);
-          broadcastToRoom(roomId, userId, {
-            type: "userLeft",
-            payload: {
-              username: ws.username,
-              user_id: userId,
-            },
-          });
-          cleanupRoom(roomId);
-        }
-        clients.get(userId).currentRoomId = null;
+        if (clients.get(userId).currentRoomId === data.roomId) removeFromAllRooms(userId);
 
         sendJson(ws, { type: "left", payload: {} });
         break;
@@ -313,6 +342,7 @@ wss.on("connection", (ws) => {
         if (!room || !room.userIds.has(userId)) break;
 
         const cleanMessage = stripHtml(rawMessage);
+        if (!cleanMessage) break;
         const messageId = uuidv4();
 
         const outbound = {
@@ -322,10 +352,15 @@ wss.on("connection", (ws) => {
             username: ws.username,
             message: cleanMessage,
             user_id: userId,
+            sent_at: Date.now(),
           },
         };
 
+        // Preserve optimistic display for clients from earlier deployments.
         broadcastToRoom(roomId, userId, outbound);
+        if (data.clientId) sendJson(ws, {
+          ...outbound, payload: { ...outbound.payload, clientId: data.clientId },
+        });
 
         // Persist to SQLite
         try {
@@ -336,7 +371,7 @@ wss.on("connection", (ws) => {
             username: ws.username,
             type: "chat",
             content: cleanMessage,
-            sentAt: Date.now(),
+            sentAt: outbound.payload.sent_at,
           });
         } catch (e) {
           console.error("Failed to save message:", e);
@@ -358,10 +393,15 @@ wss.on("connection", (ws) => {
             username: ws.username,
             image: imageData,
             user_id: userId,
+            sent_at: Date.now(),
           },
         };
 
+        // Preserve optimistic display for clients from earlier deployments.
         broadcastToRoom(roomId, userId, outbound);
+        if (data.clientId) sendJson(ws, {
+          ...outbound, payload: { ...outbound.payload, clientId: data.clientId },
+        });
 
         // Persist to SQLite
         try {
@@ -372,11 +412,27 @@ wss.on("connection", (ws) => {
             username: ws.username,
             type: "image",
             content: imageData,
-            sentAt: Date.now(),
+            sentAt: outbound.payload.sent_at,
           });
         } catch (e) {
           console.error("Failed to save image message:", e);
         }
+        break;
+      }
+
+      case "callSignal": {
+        const { roomId, targetId, callId, signal } = data;
+        const sender = clients.get(userId);
+        const target = clients.get(targetId);
+        if (targetId === userId || sender.currentRoomId !== roomId ||
+            target?.currentRoomId !== roomId || target.ws.readyState !== target.ws.OPEN) {
+          sendError(ws, "CALL_UNAVAILABLE", "That participant is unavailable.");
+          break;
+        }
+        sendJson(target.ws, {
+          type: "callSignal",
+          payload: { roomId, callId, fromId: userId, username: sender.username, signal },
+        });
         break;
       }
 
@@ -408,6 +464,7 @@ wss.on("connection", (ws) => {
 // ── Graceful shutdown ─────────────────────────────────────
 process.on("SIGTERM", () => {
   console.log("SIGTERM received, shutting down...");
+  clearInterval(heartbeat);
   wss.clients.forEach((ws) => ws.close(1001, "Server shutting down"));
   server.close(() => process.exit(0));
 });
