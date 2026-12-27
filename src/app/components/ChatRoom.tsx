@@ -300,8 +300,8 @@ export default function ChatRoom({ roomId, isProtected, connectionStatus, sendMe
           </select> : <span>Invite someone to start a call</span>}
         </div>
         <div className="room-actions">
-          <button type="button" className="icon-button" aria-label="Voice call" title="Voice call" disabled={!peer || !connected || !!call.call} onClick={() => peer && void call.start(peer, "voice")}><Phone size={17} /></button>
-          <button type="button" className="icon-button" aria-label="Video call" title="Video call" disabled={!peer || !connected || !!call.call} onClick={() => peer && void call.start(peer, "video")}><Video size={19} /></button>
+          <button type="button" className="button room-call" aria-label="Voice call" title="Voice call" disabled={!peer || !connected || !!call.call} onClick={() => peer && void call.start(peer, "voice")}><Phone size={17} /><span>Voice</span></button>
+          <button type="button" className="button room-call" aria-label="Video call" title="Video call" disabled={!peer || !connected || !!call.call} onClick={() => peer && void call.start(peer, "video")}><Video size={19} /><span>Video</span></button>
         </div>
       </div>}
       {call.call && <CallPanel session={call} />}
@@ -311,7 +311,7 @@ export default function ChatRoom({ roomId, isProtected, connectionStatus, sendMe
         setShowLatest(!atBottom.current);
       }}>
         <div className="message-list">
-          {!messages.length && <div className="chat-empty"><span className="room-icon"><MessageCircle size={23} /></span><strong>Start the conversation</strong><span>Send a message or share an image.</span></div>}
+          {!messages.length && <div className="chat-empty"><span className="room-icon"><MessageCircle size={26} strokeWidth={1.6} /></span><strong>Start the conversation</strong><span>Send a message, share an image, or invite a friend.</span></div>}
           {messages.map(message => <MessageBubble key={message.clientId ?? message.id} message={message} mine={message.user_id === userId || !!message.optimistic} roomKey={roomKey} onImage={setImage} />)}
         </div>
       </div>

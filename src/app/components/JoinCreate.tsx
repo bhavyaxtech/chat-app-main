@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ArrowRight, Headphones, Images, Lock, MessagesSquare, Video } from "lucide-react";
+import { ArrowRight, Headphones, Images, Lock, Video } from "lucide-react";
+import Image from "next/image";
 import { toast } from "sonner";
 import { useEncryption } from "../context/EncryptionContext";
 import type { ConnectionStatus } from "../hooks/useWebSocket";
@@ -78,26 +79,30 @@ export default function JoinCreate({ connectionStatus, pending, invitation, room
   return <>
     <div className="lobby">
       <section className="lobby-intro">
-        <div className="intro-mark"><MessagesSquare size={29} strokeWidth={1.7} /></div>
-        <h1>Anonymous chat.<br /><span>Just share a room.</span></h1>
-        <p>Talk with a friend or a group. Pick a display name and invite people with a link.</p>
-        <div className="features">
-          <span><Headphones size={16} /> Voice</span>
-          <span><Video size={17} /> Video</span>
-          <span><Images size={16} /> Images</span>
-        </div>
+        <h1>Anonymous chat,<br /><em>with an invite.</em></h1>
+        <p>Create a room, share the link, and chat using any display name. No account needed.</p>
       </section>
+      <div className="lobby-scene">
+        <div className="lobby-photo">
+          <Image src="/coffee-table.webp" alt="" width={1120} height={560} unoptimized />
+        </div>
+        <ul className="features" aria-label="Ways to chat">
+          <li><Headphones size={17} /> Voice calls</li>
+          <li><Video size={18} /> Video calls</li>
+          <li><Images size={17} /> Image sharing</li>
+        </ul>
+      </div>
       <section className="lobby-card" id="room-form">
         <div className="lobby-card-header">
           <h2>{mode === "create" ? "Start a room" : "Join a room"}</h2>
           <span className="connection" role="status"><i className={connected ? "status-dot online" : "status-dot"} />{connected ? "Online" : "Connecting"}</span>
         </div>
         <div className="mode-picker" aria-label="Room action">
-          <button type="button" disabled={pending || preparing} aria-pressed={mode === "create"} onClick={() => showMode("create")}>Create room</button>
-          <button type="button" disabled={pending || preparing} aria-pressed={mode === "join"} onClick={() => showMode("join")}>Join room</button>
+          <button type="button" disabled={pending || preparing} aria-pressed={mode === "create"} onClick={() => showMode("create")}>Create</button>
+          <button type="button" disabled={pending || preparing} aria-pressed={mode === "join"} onClick={() => showMode("join")}>Join</button>
         </div>
         <form className="lobby-form" onSubmit={submit}>
-          <label>Display name<input name="username" placeholder="e.g. Bluejay" autoComplete="off" value={username} onChange={event => setUsername(event.target.value)} maxLength={30} required /></label>
+          <label>Display name<input name="username" placeholder="e.g. Hazel" autoComplete="off" value={username} onChange={event => setUsername(event.target.value)} maxLength={30} required /></label>
           {mode === "join" && <label>Room code<input name="room" placeholder="Paste the room code" value={roomId} onChange={event => setRoomId(event.target.value)} autoComplete="off" required /></label>}
           {mode === "join" || protectedRoom ? <label>{mode === "join" ? "Password (if required)" : "Room password"}
             <input type="password" autoComplete={mode === "join" ? "current-password" : "new-password"} placeholder="Enter room password" value={password} onChange={event => setPassword(event.target.value)} maxLength={100} required={mode === "create"} />
@@ -107,7 +112,7 @@ export default function JoinCreate({ connectionStatus, pending, invitation, room
             <ArrowRight size={18} />
           </button>
         </form>
-        <button type="button" className="browse" disabled={!connected || pending} onClick={onBrowse}>Browse active rooms</button>
+        <button type="button" className="browse" disabled={!connected || pending} onClick={onBrowse}>Browse active rooms <ArrowRight size={15} /></button>
       </section>
     </div>
     {rooms && <AvailableRooms rooms={rooms} onSelect={room => {
